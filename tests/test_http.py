@@ -23,6 +23,7 @@ from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
 import anyio
+import httpcore2
 import httpx2
 import pytest
 from pydantic import SecretStr
@@ -1420,6 +1421,38 @@ async def test_head_commit_must_be_a_full_sha_before_any_request(mode: str) -> N
             result = await call(client, "wait_for_review", ORG, REVIEW, head_commit_sha="D" * 64)
             assert (result.status, result.gaps, result.reason) == ("COMPLETED", (), None)
         assert len(server.requests) == 1
+
+
+@pytest.mark.parametrize("request_timeout", [0.1, 30.0])
+def test_sync_read_timeout_respects_the_deadline_that_limited_it(
+    request_timeout: float, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = Clock(monkeypatch)
+    monkeypatch.setattr(_sync_http, "sleep", clock.sleep, raising=False)
+
+    class EarlyTimeoutStream(httpcore2.NetworkStream):
+        def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+            assert timeout is not None
+            clock.now += timeout - 0.0005
+            raise httpcore2.ReadTimeout("socket timed out")
+
+    def read_response(transport: _sync_http.Transport, request: httpx2.Request) -> httpx2.Response:
+        with _sync_http.mapped_errors():
+            _sync_http.NetworkStream(EarlyTimeoutStream()).read(
+                1, request.extensions["timeout"]["read"]
+            )
+        raise AssertionError("Expected the stream to time out.")
+
+    monkeypatch.setattr(_sync_http.Transport, "handle_request", read_response)
+    with ProoflineClient(SecretStr(TOKEN), timeout=request_timeout) as client:
+        if request_timeout < 1:
+            with pytest.raises(ProoflineError) as raised:
+                client.wait_for_review(ORG, REVIEW, timeout=1)
+            assert raised.value.type == "urn:proofline:sdk:timeout"
+            assert clock.now < 101
+        else:
+            assert client.wait_for_review(ORG, REVIEW, timeout=1).status == "TIMED_OUT"
+            assert clock.delays == [pytest.approx(0.0005)]
 
 
 @MODES
