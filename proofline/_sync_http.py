@@ -14,7 +14,7 @@ import threading
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from time import monotonic
+from time import monotonic, sleep
 from typing import Any
 
 import httpcore2
@@ -23,13 +23,18 @@ import httpx2
 IO_DEADLINE: ContextVar[float | None] = ContextVar("proofline_io_deadline", default=None)
 
 
+def deadline_budget(deadline: float) -> float:
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise httpcore2.ReadTimeout("The request deadline expired.")
+    return remaining
+
+
 def bounded_timeout(timeout: float | None) -> float | None:
     deadline = IO_DEADLINE.get()
     if deadline is None:
         return timeout
-    remaining = deadline - monotonic()
-    if remaining <= 0:
-        raise httpcore2.ReadTimeout("The request deadline expired.")
+    remaining = deadline_budget(deadline)
     return remaining if timeout is None else min(timeout, remaining)
 
 
@@ -78,7 +83,20 @@ class NetworkStream(httpcore2.NetworkStream):
         self._inner = inner
 
     def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
-        return self._inner.read(max_bytes, bounded_timeout(timeout))
+        deadline = IO_DEADLINE.get()
+        if deadline is None:
+            return self._inner.read(max_bytes, timeout)
+        budget = deadline_budget(deadline)
+        if timeout is not None and timeout < budget:
+            return self._inner.read(max_bytes, timeout)
+        try:
+            return self._inner.read(max_bytes, budget)
+        except httpcore2.ReadTimeout:
+            remaining = deadline - monotonic()
+            # Windows socket timers can fire just before the deadline they represent.
+            if 0 < remaining <= 0.001:
+                sleep(remaining)
+            raise
 
     def write(self, buffer: bytes, timeout: float | None = None) -> None:
         self._inner.write(buffer, bounded_timeout(timeout))
